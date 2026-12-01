@@ -515,7 +515,7 @@ function openBrowser(url, opts) {
   else if (process.platform === 'darwin') cmd = 'open "' + url + '"';
   else cmd = 'xdg-open "' + url + '"';
   try {
-    execFn(cmd, () => {});
+    execFn(cmd, { windowsHide: true }, () => {});
     return true;
   } catch (e) {
     logLine('No se pudo abrir el navegador: ' + (e && e.message));
@@ -557,6 +557,8 @@ function printBanner(info) {
 }
 
 function printStartupError(e) {
+  const detalle = e && e.message ? e.message : String(e);
+  logLine('ERROR de arranque: ' + detalle + (e && e.code ? ' (' + e.code + ')' : ''));
   console.log('========================================');
   console.log('  ERROR: el servidor no pudo arrancar');
   console.log('========================================');

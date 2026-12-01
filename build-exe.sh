@@ -18,5 +18,10 @@ mkdir -p dist
 # y Windows lo rechaza igual. Con ambos, todo el código va como texto y
 # el exe arranca en cualquier plataforma.
 npx --yes @yao-pkg/pkg server.js --targets node22-win-x64 --output dist/taqueria-server.exe --public-packages "*" --public
-echo "Listo: dist/taqueria-server.exe"
+# Parche GUI: cambia el subsistema del exe de consola (3) a GUI (2) para que
+# arranque SIN ventana negra. El servidor sigue funcionando igual (logs en
+# server.log, el navegador se abre solo). Para detenerlo: Administrador de
+# tareas > finalizar taqueria-server.exe.
+node patch-gui-subsystem.js dist/taqueria-server.exe
+echo "Listo: dist/taqueria-server.exe (sin ventana de consola)"
 echo "Copia el exe junto a index.html en la computadora de la taquería."
