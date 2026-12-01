@@ -96,7 +96,8 @@ function emptyState() {
     cortes: [],
     lastCorteIndex: 0,
     devices: [],
-    sucursalSuffix: ''
+    sucursalSuffix: '',
+    revokedDevices: []
   };
 }
 
@@ -111,7 +112,8 @@ function normalizeSeed(s) {
     cortes: Array.isArray(s.cortes) ? s.cortes : [],
     lastCorteIndex: typeof s.lastCorteIndex === 'number' && s.lastCorteIndex >= 0 ? s.lastCorteIndex : 0,
     devices: Array.isArray(s.devices) ? s.devices : [],
-    sucursalSuffix: typeof s.sucursalSuffix === 'string' ? s.sucursalSuffix : ''
+    sucursalSuffix: typeof s.sucursalSuffix === 'string' ? s.sucursalSuffix : '',
+    revokedDevices: Array.isArray(s.revokedDevices) ? s.revokedDevices.filter(x => typeof x === 'string') : []
   };
 }
 
@@ -148,6 +150,7 @@ function loadStore() {
       const raw = fs.readFileSync(f, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.version === 'number' && parsed.data && typeof parsed.data === 'object') {
+        if (!Array.isArray(parsed.data.revokedDevices)) parsed.data.revokedDevices = [];
         return parsed;
       }
     } catch (e) { /* archivo ilegible o corrupto: probar el siguiente */ }
@@ -251,8 +254,14 @@ const OPS = {
   }},
   'devices.set': { perm: 'configuracion', apply(data, p) {
     if (!Array.isArray(p.devices)) throw httpError(400, 'dispositivos inválidos');
+    const newIds = new Set(p.devices.map(d => d && d.id).filter(Boolean));
+    const removed = (data.devices || []).map(d => d && d.id).filter(id => id && !newIds.has(id));
     data.devices = p.devices;
-    return {};
+    if (removed.length) {
+      if (!Array.isArray(data.revokedDevices)) data.revokedDevices = [];
+      removed.forEach(id => { if (data.revokedDevices.indexOf(id) === -1) data.revokedDevices.push(id); });
+    }
+    return { revoked: removed };
   }},
   'sucursal.set': { perm: 'configuracion', apply(data, p) {
     data.sucursalSuffix = typeof p.suffix === 'string' ? p.suffix : '';
@@ -302,6 +311,7 @@ function createServer(opts) {
   const bakFile = dataFile + '.bak';
   const store = loadStoreFrom(dataFile, bakFile);
   const sseClients = new Set();
+  const sseByDevice = new Map();
 
   function loadStoreFrom(df, bf) {
     for (const f of [df, bf]) {
@@ -309,6 +319,7 @@ function createServer(opts) {
         const raw = fs.readFileSync(f, 'utf8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.version === 'number' && parsed.data && typeof parsed.data === 'object') {
+          if (!Array.isArray(parsed.data.revokedDevices)) parsed.data.revokedDevices = [];
           return parsed;
         }
       } catch (e) { /* probar el siguiente */ }
@@ -329,14 +340,34 @@ function createServer(opts) {
     }
   }
 
-  function ensureDevice(deviceId) {
+  /* Corta la conexión en vivo de un dispositivo eliminado y le avisa con
+   * un evento "revoked" antes de cerrar. */
+  function revokeDeviceConnections(deviceId) {
+    const set = sseByDevice.get(deviceId);
+    if (!set) return;
+    for (const res of Array.from(set)) {
+      try { res.write('event: revoked\ndata: {}\n\n'); } catch (e) {}
+      try { res.end(); } catch (e) {}
+      sseClients.delete(res);
+    }
+    sseByDevice.delete(deviceId);
+  }
+
+  function isRevoked(deviceId) {
+    return !!deviceId && Array.isArray(store.data.revokedDevices) && store.data.revokedDevices.indexOf(deviceId) !== -1;
+  }
+
+  function ensureDevice(deviceId, info) {
     if (!deviceId) return null;
+    if (isRevoked(deviceId)) return null;
     let perms = devicePerms(store.data, deviceId);
     if (!perms) {
+      const nombre = (info && typeof info.name === 'string' && info.name.trim()) ? info.name.trim().slice(0, 60) : 'Dispositivo nuevo';
+      const tipo = (info && typeof info.type === 'string' && info.type.trim()) ? info.type.trim().slice(0, 30) : 'Otro';
       store.data.devices.push({
         id: deviceId,
-        nombre: 'Dispositivo nuevo',
-        tipo: 'Otro',
+        nombre: nombre,
+        tipo: tipo,
         permisos: Object.assign({}, DEFAULT_PERMS)
       });
       perms = devicePerms(store.data, deviceId);
@@ -391,20 +422,34 @@ function createServer(opts) {
 
       /* Eventos en vivo (SSE) */
       if (req.method === 'GET' && pathname === '/events') {
+        const devId = url.searchParams.get('deviceId') || '';
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
           'Connection': 'keep-alive',
           'Access-Control-Allow-Origin': '*'
         });
+        if (devId && isRevoked(devId)) {
+          res.write('event: revoked\ndata: {}\n\n');
+          res.end();
+          return;
+        }
         res.write('event: state\ndata: ' + JSON.stringify({ version: store.version, state: store.data }) + '\n\n');
         sseClients.add(res);
+        if (devId) {
+          if (!sseByDevice.has(devId)) sseByDevice.set(devId, new Set());
+          sseByDevice.get(devId).add(res);
+        }
         const hb = setInterval(() => {
           try { res.write(': ping\n\n'); } catch (e) { /* cliente caído */ }
         }, 25000);
         req.on('close', () => {
           clearInterval(hb);
           sseClients.delete(res);
+          if (devId) {
+            const s = sseByDevice.get(devId);
+            if (s) { s.delete(res); if (!s.size) sseByDevice.delete(devId); }
+          }
         });
         return;
       }
@@ -418,7 +463,13 @@ function createServer(opts) {
         }
         const deviceId = body.deviceId || '';
         if (!deviceId) throw httpError(400, 'falta deviceId');
-        const perms = ensureDevice(deviceId);
+        if (isRevoked(deviceId)) {
+          sendJson(res, 403, { ok: false, error: 'dispositivo eliminado' });
+          return;
+        }
+        const isNew = !devicePerms(store.data, deviceId);
+        const perms = ensureDevice(deviceId, { name: body.name, type: body.type });
+        if (isNew && store.version > 0) store.version += 1;
         persistStore();
         broadcast();
         sendJson(res, 200, { ok: true, isAdmin: false, permissions: perms });
@@ -446,6 +497,10 @@ function createServer(opts) {
 
         if (!isLoopback(req)) {
           if (!deviceId) throw httpError(400, 'falta deviceId');
+          if (isRevoked(deviceId)) {
+            sendJson(res, 403, { ok: false, error: 'dispositivo eliminado' });
+            return;
+          }
           ensureDevice(deviceId);
         }
         if (!isLoopback(req) && def.perm) {
@@ -460,6 +515,9 @@ function createServer(opts) {
         store.version += 1;
         persistStore();
         broadcast();
+        if (result && Array.isArray(result.revoked)) {
+          result.revoked.forEach(id => revokeDeviceConnections(id));
+        }
         sendJson(res, 200, { ok: true, version: store.version, state: store.data, result: result || {} });
         return;
       }

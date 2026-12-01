@@ -3799,6 +3799,12 @@ function refreshFromSync() {
   if (currentScreenId === 'screenComandas') renderComandas();
   else if (currentScreenId === 'screenVentas') renderVentas();
   else if (currentScreenId === 'screenPos') { renderTabs(); renderGrid(); renderTicket(); }
+  else if (currentScreenId === 'screenConfig' && configTab === 'dispositivos') {
+    /* Si entró o salió un dispositivo, refrescar la lista al instante
+     * (solo si cambiaron los IDs, para no perder el foco al teclear un nombre). */
+    const devKey = (devices || []).map(d => d && d.id).join('|');
+    if (devKey !== (renderDevices._lastKey || '')) renderDevices();
+  }
   updateSyncBanner();
 }
 
@@ -3866,6 +3872,18 @@ function localHasMeaningfulData() {
 }
 
 async function seedServer(url) {
+  /* Asegurar que este dispositivo aparezca con su nombre detectado */
+  const did = Sync.deviceId;
+  let self = (devices || []).find(d => d && d.id === did);
+  if (!self) {
+    self = { id: did, nombre: '', tipo: 'Otro', permisos: { pos: true, comandas: true, cobrar: false, cortes: false, ventas: false, configuracion: false } };
+    devices.push(self);
+  }
+  const dn = detectDeviceName();
+  if (dn && (!self.nombre || self.nombre === 'Este dispositivo')) {
+    self.nombre = dn;
+    self.tipo = detectDeviceType();
+  }
   const payload = {
     catalog: catalog, comandas: comandas, comandaSeq: comandaSeq, sales: sales,
     session: session, cortes: cortes, lastCorteIndex: lastCorteIndex,
@@ -3902,6 +3920,18 @@ function openEvents(url) {
     } catch (e) {}
   };
   es.addEventListener('state', onState);
+  es.addEventListener('revoked', () => {
+    if (Sync.es === es) Sync.es = null;
+    try { es.close(); } catch (e) {}
+    Sync.mode = 'local';
+    Sync.serverUrl = null;
+    Sync.perms = null;
+    Sync.isAdmin = false;
+    Sync.version = -1;
+    try { localStorage.removeItem(LS_SYNC_URL); localStorage.setItem(LS_SYNC_DISABLED, '1'); } catch (e) {}
+    updateSyncBanner();
+    toast('Este dispositivo fue eliminado por el administrador.');
+  });
   es.onmessage = onState;
   es.onerror = () => {
     if (Sync.mode !== 'connected') return;
@@ -3924,17 +3954,23 @@ async function tryConnect(rawUrl) {
   Sync.mode = 'connecting';
   updateSyncBanner();
   try {
-    const res = await fetchWithTimeout(url + '/state', 4000);
-    if (!res.ok) throw new Error('sin respuesta');
-    const data = await res.json();
     let reg = { permissions: null, isAdmin: false };
     try {
       const rr = await fetchWithTimeout(url + '/register', 4000, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: Sync.deviceId, name: '', type: '' })
+        body: JSON.stringify({ deviceId: Sync.deviceId, name: detectDeviceName(), type: detectDeviceType() })
       });
+      if (rr.status === 403) {
+        Sync.mode = 'local';
+        updateSyncBanner();
+        toast('Este dispositivo fue eliminado por el administrador.');
+        return false;
+      }
       if (rr.ok) reg = await rr.json();
     } catch (e) {}
+    const res = await fetchWithTimeout(url + '/state', 4000);
+    if (!res.ok) throw new Error('sin respuesta');
+    const data = await res.json();
     Sync.perms = reg.permissions || null;
     Sync.isAdmin = !!reg.isAdmin;
     Sync.serverUrl = url;
@@ -5221,6 +5257,29 @@ function qrSvg(text) {
   } catch (e) { return ''; }
 }
 
+/* Nombre/tipo del dispositivo según el navegador, para que al conectarse
+ * aparezca en "Dispositivos conectados" con un nombre reconocible
+ * (el administrador puede cambiarlo después y se actualiza en el dispositivo). */
+function detectDeviceName() {
+  const ua = navigator.userAgent || '';
+  const platform = navigator.platform || '';
+  if (/iPad/.test(ua) || (platform === 'MacIntel' && navigator.maxTouchPoints > 1)) return 'iPad';
+  if (/iPhone|iPod/.test(ua)) return 'iPhone';
+  if (/SM-[TX]\d{3}/.test(ua) || /GT-P\d{4}/.test(ua) || /Galaxy Tab/.test(ua)) return 'Tablet Samsung';
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Celular Android' : 'Tablet Android';
+  if (/Windows/.test(ua)) return 'Computadora Windows';
+  if (/Macintosh|Mac OS X/.test(ua)) return 'Computadora Mac';
+  if (/Linux/.test(ua)) return 'Computadora Linux';
+  return '';
+}
+function detectDeviceType() {
+  const n = detectDeviceName();
+  if (/iPad|Tablet/.test(n)) return 'Tablet';
+  if (/iPhone|Celular/.test(n)) return 'Celular';
+  if (/Computadora/.test(n)) return 'Computadora';
+  return 'Otro';
+}
+
 function renderDevices(exemptId) {
   // Si un dispositivo está nulo (sin nombre) se borra automáticamente
   if (pruneDevices(devices, exemptId) > 0) save(LS_DEVICES, devices);
@@ -5405,6 +5464,7 @@ function renderDevices(exemptId) {
   note.textContent = 'Los dispositivos y permisos se sincronizan con la computadora cuando está conectada; en modo local se guardan solo en este dispositivo.';
   secD.appendChild(note);
   body.appendChild(secD);
+  renderDevices._lastKey = (devices || []).map(d => d && d.id).join('|');
 }
 
 /* ================= Impresión de tickets ================= */
